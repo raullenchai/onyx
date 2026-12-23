@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -344,14 +345,39 @@ def count_sso_provider_links(db_session: Session, name: str) -> SSOProviderLinkC
     return SSOProviderLinkCounts(linked_users=linked, renamed_users=renamed)
 
 
+def email_domain_is_allowed(email: str, allowed_domains: Sequence[str]) -> bool:
+    """True when ``allowed_domains`` is empty or holds the domain of ``email``."""
+    if not allowed_domains:
+        return True
+    _, _, domain = email.rpartition("@")
+    return domain.strip().lower() in allowed_domains
+
+
+class PasswordSignIn(BaseModel):
+    """What decides if a password is a way in for a user: password login is
+    on, the user knows the password (see User.has_known_password), and the
+    email passes the domain list that a password sign-in checks. An empty
+    list restricts nothing."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool
+    email_domains: tuple[str, ...] = ()
+
+    def is_a_way_in(self, email: str, has_known_password: bool) -> bool:
+        return (
+            self.enabled
+            and has_known_password
+            and email_domain_is_allowed(email, self.email_domains)
+        )
+
+
 def fetch_sso_provider_stranded_user_emails(
-    db_session: Session, name: str, *, password_auth_enabled: bool
+    db_session: Session, name: str, *, password_sign_in: PasswordSignIn
 ) -> list[str]:
     """Emails, in order, of the active users who cannot sign in when this
     provider is off or gone: they are linked to it and to no other enabled
-    provider, and cannot sign in with a password. A password is a way in
-    when password login is on and the user knows it
-    (see User.has_known_password)."""
+    provider, and a password is not a way in for them (see PasswordSignIn)."""
     links = OAuthAccount.__table__.c
     other_enabled_names = select(SSOProvider.name).where(
         SSOProvider.enabled.is_(True), SSOProvider.name != name
@@ -361,33 +387,31 @@ def fetch_sso_provider_stranded_user_emails(
     )
     user_columns = User.__table__.c
     stmt = (
-        select(user_columns.email)
+        select(user_columns.email, user_columns.has_known_password)
         .where(
             user_columns.is_active.is_(True),
             user_columns.id.in_(select(links.user_id).where(links.oauth_name == name)),
             user_columns.id.not_in(other_link_user_ids),
-            *(
-                [user_columns.has_known_password.is_(False)]
-                if password_auth_enabled
-                else []
-            ),
         )
         .distinct()
         .order_by(user_columns.email)
     )
-    return list(db_session.scalars(stmt).all())
+    return [
+        email
+        for email, has_known_password in db_session.execute(stmt)
+        if not password_sign_in.is_a_way_in(email, has_known_password)
+    ]
 
 
 def admin_sign_in_survives_provider_off(
     db_session: Session,
     name: str,
     admin_user_ids: list[UUID],
-    password_auth_enabled: bool,
+    password_sign_in: PasswordSignIn,
 ) -> bool:
     """False when turning this provider off takes the admins' way in: an admin
     signs in through it, and no admin has a link to another enabled provider
-    or, with password login on, a password that the admin knows
-    (see User.has_known_password)."""
+    or a password that is a way in (see PasswordSignIn)."""
     links = OAuthAccount.__table__.c
     provider_names_by_admin: dict[UUID, set[str]] = {
         admin_id: set() for admin_id in admin_user_ids
@@ -404,19 +428,18 @@ def admin_sign_in_survives_provider_off(
         for provider in fetch_sso_providers(db_session, enabled_only=True)
         if provider.name != name
     }
-    admins_with_known_password: set[UUID] = set()
-    if password_auth_enabled:
-        user_columns = User.__table__.c
-        admins_with_known_password = set(
-            db_session.scalars(
-                select(user_columns.id).where(
-                    user_columns.id.in_(admin_user_ids),
-                    user_columns.has_known_password.is_(True),
-                )
-            ).all()
+    user_columns = User.__table__.c
+    admins_with_password = {
+        admin_id
+        for admin_id, email, has_known_password in db_session.execute(
+            select(
+                user_columns.id, user_columns.email, user_columns.has_known_password
+            ).where(user_columns.id.in_(admin_user_ids))
         )
+        if password_sign_in.is_a_way_in(email, has_known_password)
+    }
     return any(
-        bool(names & other_enabled_names) or admin_id in admins_with_known_password
+        bool(names & other_enabled_names) or admin_id in admins_with_password
         for admin_id, names in provider_names_by_admin.items()
     )
 
@@ -435,15 +458,19 @@ def sign_in_user_id(user: User | None) -> UUID | None:
 
 
 def user_sign_in_survives_provider_off(
-    db_session: Session, name: str, user_id: UUID, *, password_auth_enabled: bool
+    db_session: Session, name: str, user_id: UUID, *, password_sign_in: PasswordSignIn
 ) -> bool:
     """False when turning this provider off locks this user out: the user
-    signs in through it, has no link to another enabled provider, and cannot
-    sign in with a password. A password is a way in when password login is on
-    and the user knows it (see User.has_known_password)."""
+    signs in through it, has no link to another enabled provider, and a
+    password is not a way in (see PasswordSignIn)."""
     user_columns = User.__table__.c
-    if password_auth_enabled and db_session.scalar(
-        select(user_columns.has_known_password).where(user_columns.id == user_id)
+    row = db_session.execute(
+        select(user_columns.email, user_columns.has_known_password).where(
+            user_columns.id == user_id
+        )
+    ).first()
+    if row is not None and password_sign_in.is_a_way_in(
+        row.email, row.has_known_password
     ):
         return True
     links = OAuthAccount.__table__.c

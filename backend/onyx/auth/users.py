@@ -168,7 +168,7 @@ from onyx.db.sandbox import (
     get_sandbox_purge_targets,
     get_user_sandbox_blob_prefixes,
 )
-from onyx.db.sso_provider import lock_sso_provider_for_share
+from onyx.db.sso_provider import email_domain_is_allowed, lock_sso_provider_for_share
 from onyx.db.users import (
     admin_exists,
     assign_user_to_default_groups__no_commit,
@@ -213,7 +213,6 @@ from onyx.server.playground import (
 )
 from onyx.server.security.store import (
     apply_default_password_lockdown,
-    email_domain_is_allowed,
     get_security_settings,
 )
 from onyx.server.settings.store import load_settings
@@ -1040,7 +1039,9 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         if user_needs_to_be_verified() or (
             user.email in get_default_admin_user_emails()
         ):
-            await self._update(user, {"password": generate_password()})
+            await self._update(
+                user, {"password": generate_password(), "has_known_password": False}
+            )
             await self.revoke_sessions(user)
         user = await self.user_db.update(user, {"is_verified": True})
         await self.on_after_verify(user)
@@ -2176,6 +2177,10 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
                 await self.user_db.update(
                     user, {"hashed_password": updated_password_hash}
                 )
+            # The user proved that they know the password. An account from
+            # before the flag, with a provider link, has it False until now.
+            if not user.has_known_password:
+                await self.user_db.update(user, {"has_known_password": True})
 
             self._login = _AuthenticatedLogin(user, tenant_id)
             return user
@@ -2236,9 +2241,10 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             self.user_db.session, user.id
         )
         # The person who set, changed or reset it knows it. An admin reset
-        # hands the new password to the user.
+        # hands the new password to the user. A caller that writes a password
+        # nobody holds passes the flag as False.
         updated_user = await super()._update(
-            user, {**update_dict, "has_known_password": True}
+            user, {"has_known_password": True, **update_dict}
         )
         logger.info(
             "Revoked %d personal access token(s) for user %s after a password change",

@@ -21,6 +21,7 @@ from onyx.db.engine.async_sql_engine import get_async_session_context_manager
 from onyx.db.enums import SSOProviderType
 from onyx.db.models import OAuthAccount, SSOProvider, User
 from onyx.db.sso_provider import (
+    PasswordSignIn,
     admin_has_enabled_provider_link,
     admin_sign_in_survives_provider_off,
     count_sso_provider_links,
@@ -286,7 +287,9 @@ def test_stranded_users_have_no_other_enabled_provider(db_session: Session) -> N
 
         def stranded(password_auth_enabled: bool) -> list[str]:
             return fetch_sso_provider_stranded_user_emails(
-                db_session, name, password_auth_enabled=password_auth_enabled
+                db_session,
+                name,
+                password_sign_in=PasswordSignIn(enabled=password_auth_enabled),
             )
 
         assert stranded(True) == [only_here.email]
@@ -317,7 +320,10 @@ def test_provider_off_must_leave_an_admin_who_can_sign_in(db_session: Session) -
 
     def survives(admins: list[User], password_auth_enabled: bool) -> bool:
         return admin_sign_in_survives_provider_off(
-            db_session, name, [admin.id for admin in admins], password_auth_enabled
+            db_session,
+            name,
+            [admin.id for admin in admins],
+            PasswordSignIn(enabled=password_auth_enabled),
         )
 
     try:
@@ -402,9 +408,16 @@ def test_provider_off_must_not_lock_out_the_admin_who_turns_it_off(
     name, other_name = provider.name, other.name
     admin: User = create_test_user(db_session, "self_lockout_admin", is_admin=True)
 
-    def survives(password_auth_enabled: bool = False) -> bool:
+    def survives(
+        password_auth_enabled: bool = False, email_domains: tuple[str, ...] = ()
+    ) -> bool:
         return user_sign_in_survives_provider_off(
-            db_session, name, admin.id, password_auth_enabled=password_auth_enabled
+            db_session,
+            name,
+            admin.id,
+            password_sign_in=PasswordSignIn(
+                enabled=password_auth_enabled, email_domains=email_domains
+            ),
         )
 
     try:
@@ -424,5 +437,10 @@ def test_provider_off_must_not_lock_out_the_admin_who_turns_it_off(
         db_session.commit()
         assert survives(password_auth_enabled=True) is True
         assert survives(password_auth_enabled=False) is False
+        # A password sign-in checks the email domain list, so a password is
+        # not a way in for an admin whose domain is not in it.
+        own_domain = admin.email.rpartition("@")[2].lower()
+        assert survives(True, email_domains=(own_domain,)) is True
+        assert survives(True, email_domains=("other.example",)) is False
     finally:
         _cleanup(db_session, [admin], [name, other_name])
