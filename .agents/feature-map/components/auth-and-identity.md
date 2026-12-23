@@ -416,7 +416,11 @@ unknown emails, so that access is ready at signup ([[permission-sync]]).
    that turns password login off needs an enabled provider, and the admin who
    saves must have a link to one (`server/security/store.py:apply_patch`).
    A provider turn-off must not lock out the admin who makes it
-   (`server/manage/sso/api.py:_reject_stranding_yourself`). The workspace
+   (`server/manage/sso/api.py:_reject_stranding_yourself`). A password counts
+   as a way in when password login is on and the user knows the password
+   (`User.has_known_password`): a provider link does not take a password
+   away, and an account that a provider, a JWT or SAML created has a random
+   one. The workspace
    email domain list governs sign-up and password sign-in
    (`onyx/auth/users.py:email_passes_workspace_domains`), not a sign-in
    through an SSO provider, which uses the provider's own list. A save cannot

@@ -283,15 +283,24 @@ def test_stranded_users_have_no_other_enabled_provider(db_session: Session) -> N
     _attach_link(db_session, also_there, other_name)
     _attach_link(db_session, elsewhere, other_name)
     try:
-        assert fetch_sso_provider_stranded_user_emails(db_session, name) == [
-            only_here.email
-        ]
+
+        def stranded(password_auth_enabled: bool) -> list[str]:
+            return fetch_sso_provider_stranded_user_emails(
+                db_session, name, password_auth_enabled=password_auth_enabled
+            )
+
+        assert stranded(True) == [only_here.email]
 
         # A provider that is off is no way in, so its users count too.
         set_sso_provider_enabled(db_session, other.id, False)
-        assert fetch_sso_provider_stranded_user_emails(db_session, name) == sorted(
-            [only_here.email, also_there.email]
-        )
+        assert stranded(True) == sorted([only_here.email, also_there.email])
+
+        # A user who knows a password has it as a way in, while password
+        # login is on.
+        only_here.has_known_password = True
+        db_session.commit()
+        assert stranded(True) == [also_there.email]
+        assert stranded(False) == sorted([only_here.email, also_there.email])
     finally:
         _cleanup(db_session, [only_here, also_there, elsewhere], [name, other_name])
 
@@ -303,6 +312,8 @@ def test_provider_off_must_leave_an_admin_who_can_sign_in(db_session: Session) -
     sso_admin: User = create_test_user(db_session, "sso_admin_linked", is_admin=True)
     second_admin: User = create_test_user(db_session, "sso_admin_two", is_admin=True)
     _attach_link(db_session, sso_admin, name)
+    second_admin.has_known_password = True
+    db_session.commit()
 
     def survives(admins: list[User], password_auth_enabled: bool) -> bool:
         return admin_sign_in_survives_provider_off(
@@ -323,6 +334,13 @@ def test_provider_off_must_leave_an_admin_who_can_sign_in(db_session: Session) -
         assert survives([sso_admin], False) is True
         set_sso_provider_enabled(db_session, other.id, False)
         assert survives([sso_admin], False) is False
+
+        # An admin who registered with a password, then signed in through the
+        # provider, keeps the password as a way in.
+        sso_admin.has_known_password = True
+        db_session.commit()
+        assert survives([sso_admin], True) is True
+        assert survives([sso_admin], False) is False
     finally:
         _cleanup(db_session, [sso_admin, second_admin], [name, other_name])
 
@@ -335,8 +353,11 @@ def test_password_login_off_strands_the_users_with_no_provider_link(
     password_user: User = create_test_user(db_session, "password_only")
     linked_user: User = create_test_user(db_session, "password_off_linked")
     inactive_user: User = create_test_user(db_session, "password_off_inactive")
+    no_password_user: User = create_test_user(db_session, "password_off_unknown")
     _attach_link(db_session, linked_user, name)
     inactive_user.is_active = False
+    for user in (password_user, linked_user, inactive_user):
+        user.has_known_password = True
     db_session.commit()
 
     try:
@@ -344,8 +365,14 @@ def test_password_login_off_strands_the_users_with_no_provider_link(
         assert password_user.email in stranded
         assert linked_user.email not in stranded
         assert inactive_user.email not in stranded
+        # An account that a JWT created has no link and no known password.
+        assert no_password_user.email not in stranded
     finally:
-        _cleanup(db_session, [password_user, linked_user, inactive_user], [name])
+        _cleanup(
+            db_session,
+            [password_user, linked_user, inactive_user, no_password_user],
+            [name],
+        )
 
 
 def test_password_login_off_needs_an_admin_with_an_enabled_provider(
@@ -375,8 +402,10 @@ def test_provider_off_must_not_lock_out_the_admin_who_turns_it_off(
     name, other_name = provider.name, other.name
     admin: User = create_test_user(db_session, "self_lockout_admin", is_admin=True)
 
-    def survives() -> bool:
-        return user_sign_in_survives_provider_off(db_session, name, admin.id)
+    def survives(password_auth_enabled: bool = False) -> bool:
+        return user_sign_in_survives_provider_off(
+            db_session, name, admin.id, password_auth_enabled=password_auth_enabled
+        )
 
     try:
         # The admin does not sign in through the provider.
@@ -388,5 +417,12 @@ def test_provider_off_must_not_lock_out_the_admin_who_turns_it_off(
         assert survives() is True
         set_sso_provider_enabled(db_session, other.id, False)
         assert survives() is False
+
+        # The bug this guards: an admin who registered with a password and
+        # then signed in through the provider has two ways in.
+        admin.has_known_password = True
+        db_session.commit()
+        assert survives(password_auth_enabled=True) is True
+        assert survives(password_auth_enabled=False) is False
     finally:
         _cleanup(db_session, [admin], [name, other_name])

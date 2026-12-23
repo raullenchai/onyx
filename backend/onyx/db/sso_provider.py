@@ -345,12 +345,13 @@ def count_sso_provider_links(db_session: Session, name: str) -> SSOProviderLinkC
 
 
 def fetch_sso_provider_stranded_user_emails(
-    db_session: Session, name: str
+    db_session: Session, name: str, *, password_auth_enabled: bool
 ) -> list[str]:
     """Emails, in order, of the active users who cannot sign in when this
     provider is off or gone: they are linked to it and to no other enabled
-    provider. A user with a provider link has no password (see
-    User.password_configured)."""
+    provider, and cannot sign in with a password. A password is a way in
+    when password login is on and the user knows it
+    (see User.has_known_password)."""
     links = OAuthAccount.__table__.c
     other_enabled_names = select(SSOProvider.name).where(
         SSOProvider.enabled.is_(True), SSOProvider.name != name
@@ -365,6 +366,11 @@ def fetch_sso_provider_stranded_user_emails(
             user_columns.is_active.is_(True),
             user_columns.id.in_(select(links.user_id).where(links.oauth_name == name)),
             user_columns.id.not_in(other_link_user_ids),
+            *(
+                [user_columns.has_known_password.is_(False)]
+                if password_auth_enabled
+                else []
+            ),
         )
         .distinct()
         .order_by(user_columns.email)
@@ -380,8 +386,8 @@ def admin_sign_in_survives_provider_off(
 ) -> bool:
     """False when turning this provider off takes the admins' way in: an admin
     signs in through it, and no admin has a link to another enabled provider
-    or, with password login on, a password. A user with a provider link has no
-    password (see User.password_configured)."""
+    or, with password login on, a password that the admin knows
+    (see User.has_known_password)."""
     links = OAuthAccount.__table__.c
     provider_names_by_admin: dict[UUID, set[str]] = {
         admin_id: set() for admin_id in admin_user_ids
@@ -398,9 +404,20 @@ def admin_sign_in_survives_provider_off(
         for provider in fetch_sso_providers(db_session, enabled_only=True)
         if provider.name != name
     }
+    admins_with_known_password: set[UUID] = set()
+    if password_auth_enabled:
+        user_columns = User.__table__.c
+        admins_with_known_password = set(
+            db_session.scalars(
+                select(user_columns.id).where(
+                    user_columns.id.in_(admin_user_ids),
+                    user_columns.has_known_password.is_(True),
+                )
+            ).all()
+        )
     return any(
-        bool(names & other_enabled_names) or (password_auth_enabled and not names)
-        for names in provider_names_by_admin.values()
+        bool(names & other_enabled_names) or admin_id in admins_with_known_password
+        for admin_id, names in provider_names_by_admin.items()
     )
 
 
@@ -418,11 +435,17 @@ def sign_in_user_id(user: User | None) -> UUID | None:
 
 
 def user_sign_in_survives_provider_off(
-    db_session: Session, name: str, user_id: UUID
+    db_session: Session, name: str, user_id: UUID, *, password_auth_enabled: bool
 ) -> bool:
     """False when turning this provider off locks this user out: the user
-    signs in through it and has no link to another enabled provider. A user
-    with a provider link has no password (see User.password_configured)."""
+    signs in through it, has no link to another enabled provider, and cannot
+    sign in with a password. A password is a way in when password login is on
+    and the user knows it (see User.has_known_password)."""
+    user_columns = User.__table__.c
+    if password_auth_enabled and db_session.scalar(
+        select(user_columns.has_known_password).where(user_columns.id == user_id)
+    ):
+        return True
     links = OAuthAccount.__table__.c
     provider_names = set(
         db_session.scalars(
@@ -440,10 +463,10 @@ def user_sign_in_survives_provider_off(
 
 
 def fetch_password_only_user_emails(db_session: Session) -> list[str]:
-    """Emails, in order, of the active users who sign in with a password: they
-    have no provider link (see User.password_configured). With password login
-    off, each can sign in only through SSO with the same email, which works
-    when the identity provider knows that email."""
+    """Emails, in order, of the active users whose only way in is a password:
+    they know it (see User.has_known_password) and have no provider link. With
+    password login off, each can sign in only through SSO with the same email,
+    which works when the identity provider knows that email."""
     links = OAuthAccount.__table__.c
     user_columns = User.__table__.c
     stmt = (
@@ -451,6 +474,7 @@ def fetch_password_only_user_emails(db_session: Session) -> list[str]:
         .where(
             user_columns.is_active.is_(True),
             user_columns.account_type == AccountType.STANDARD,
+            user_columns.has_known_password.is_(True),
             user_columns.id.not_in(select(links.user_id)),
             ~api_key_email_clause(user_columns.email),
             user_columns.email != ANONYMOUS_USER_EMAIL,

@@ -537,6 +537,12 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
 
     # Profile fields, shown in Settings > Account. The user's own settings
     # are in `UserPreferences`.
+    # The owner knows the password: they registered with it, or set, changed
+    # or reset it. False for an account that a provider sign-in, a JWT or SAML
+    # created, whose password is random and held by nobody.
+    has_known_password: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # Full name. SCIM provisioning keeps it in sync with the IdP.
     personal_name: Mapped[str | None] = mapped_column(String, nullable=True)
     # The name Onyx calls the user. Only the user sets it.
@@ -683,10 +689,9 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
 
     @property
     def password_configured(self) -> bool:
-        """
-        Returns True if the user has at least one OAuth (or OIDC) account.
-        """
-        return not bool(self.oauth_accounts)
+        """True when the user can use the password features: the user knows
+        the password. A provider link does not take a password away."""
+        return self.has_known_password
 
     @property
     def addressed_name(self) -> str | None:

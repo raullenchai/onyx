@@ -205,7 +205,12 @@ def _reject_stranding_yourself(
     if (
         not provider.enabled
         or user_id is None
-        or user_sign_in_survives_provider_off(db_session, provider.name, user_id)
+        or user_sign_in_survives_provider_off(
+            db_session,
+            provider.name,
+            user_id,
+            password_auth_enabled=load_effective_uncached().password_auth_enabled,
+        )
     ):
         return
     raise OnyxError(
@@ -426,7 +431,10 @@ def sso_sign_in_locks_endpoint(
             for provider in enabled_providers
             if user_id is not None
             and not user_sign_in_survives_provider_off(
-                db_session, provider.name, user_id
+                db_session,
+                provider.name,
+                user_id,
+                password_auth_enabled=password_auth_enabled,
             )
         ],
         self_lockout_password_login=password_auth_enabled
@@ -459,7 +467,9 @@ def sso_provider_handoff_endpoint(
         linked_users=counts.linked_users,
         renamed_users=counts.renamed_users,
         stranded_user_emails=fetch_sso_provider_stranded_user_emails(
-            db_session, provider.name
+            db_session,
+            provider.name,
+            password_auth_enabled=load_effective_uncached().password_auth_enabled,
         ),
     )
 

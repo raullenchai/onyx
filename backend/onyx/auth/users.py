@@ -1186,6 +1186,12 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
                 try:
                     user = await super().create(user_create, safe=safe, request=request)
                     user_created = True
+                    if safe:
+                        # The registrant chose this password. Every other
+                        # caller passes a random one that nobody holds.
+                        user = await self.user_db.update(
+                            user, {"has_known_password": True}
+                        )
                 except IntegrityError as error:
                     # Race condition: another request created the same user after the
                     # pre-insert existence check but before our commit.
@@ -1299,6 +1305,7 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
                 sync_user.hashed_password = self.password_helper.hash(
                     user_create.password
                 )
+                sync_user.has_known_password = safe
                 # A registrant must not self-verify an address they do not own.
                 sync_user.is_verified = (
                     False if safe else (user_create.is_verified or False)
@@ -2228,7 +2235,11 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         revoked_pat_count = await revoke_all_pats_for_user__no_commit(
             self.user_db.session, user.id
         )
-        updated_user = await super()._update(user, update_dict)
+        # The person who set, changed or reset it knows it. An admin reset
+        # hands the new password to the user.
+        updated_user = await super()._update(
+            user, {**update_dict, "has_known_password": True}
+        )
         logger.info(
             "Revoked %d personal access token(s) for user %s after a password change",
             revoked_pat_count,
