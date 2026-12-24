@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import Depends
 from fastapi_users_db_sqlalchemy import SQLAlchemyUserDatabase
 from fastapi_users_db_sqlalchemy.access_token import SQLAlchemyAccessTokenDatabase
-from sqlalchemy import Select, delete, func
+from sqlalchemy import Select, delete, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import Session
@@ -32,6 +32,23 @@ async def lock_user_for_password_change(
     return await db_session.scalar(
         select(users.email).where(users.id == user_id).with_for_update()
     )
+
+
+async def mark_password_known(
+    db_session: AsyncSession, user_id: UUID, hashed_password: str
+) -> None:
+    """Record that the user knows the password, after a sign-in with it. Only
+    while ``hashed_password`` is still the stored hash: another request can
+    replace it with a random one that nobody holds."""
+    await db_session.execute(
+        update(User)
+        .where(
+            User.id == user_id,  # ty: ignore[invalid-argument-type]
+            User.hashed_password == hashed_password,  # ty: ignore[invalid-argument-type]
+        )
+        .values(has_known_password=True)
+    )
+    await db_session.commit()
 
 
 async def reload_user_oidc_expiry(db_session: AsyncSession, user: User) -> None:

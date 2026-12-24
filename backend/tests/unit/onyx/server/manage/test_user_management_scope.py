@@ -21,6 +21,7 @@ def _user(email: str, account_type: AccountType = AccountType.STANDARD) -> User:
         account_type=account_type,
         is_active=True,
         hashed_password="test-hash",
+        has_known_password=False,
         personal_name=None,
         created_at=datetime.now(timezone.utc),
         updated_at=datetime.now(timezone.utc),

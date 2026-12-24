@@ -153,6 +153,7 @@ from onyx.db.auth import (
     get_user_count,
     get_user_db,
     lock_user_for_password_change,
+    mark_password_known,
 )
 from onyx.db.engine.async_sql_engine import get_async_session_context_manager
 from onyx.db.engine.sql_engine import (
@@ -2180,7 +2181,11 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             # The user proved that they know the password. An account from
             # before the flag, with a provider link, has it False until now.
             if not user.has_known_password:
-                await self.user_db.update(user, {"has_known_password": True})
+                await mark_password_known(
+                    self.user_db.session,
+                    user.id,
+                    updated_password_hash or user.hashed_password,
+                )
 
             self._login = _AuthenticatedLogin(user, tenant_id)
             return user
